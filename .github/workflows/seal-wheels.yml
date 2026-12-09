@@ -1,0 +1,436 @@
+# Seal port of the release workflow that builds and publishes the brotli PyPI
+# distributions: google/brotli-wheels .github/workflows/ci.yml at ca4fed169b
+# (the commit that released 1.2.0, with src/brotli = this tree at v1.2.0).
+# PACKAGE_DIR is "." because this workflow runs inside the brotli tree itself;
+# the brotli-wheels normalize-package-name.patch (NAME = "brotli") is applied
+# in setup.py instead of at build time. The PyPI deploy job is dropped.
+
+name: Seal Build + Test wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "unittest discover -p pattern (e.g. decompress_test.py); empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  PROJECT_NAME: brotli
+  PACKAGE_DIR: .
+  # Registry time machine: resolve cibuildwheel and the PEP 517 build backend
+  # (setuptools / wheel) as they were on the 1.2.0 release date.
+  PIP_INDEX_URL: https://:2025-11-05T18:37:53.429868Z@time-machines-pypi.sealsecurity.io/
+  CIBW_ENVIRONMENT_PASS_LINUX: PIP_INDEX_URL
+  CIBW_TEST_COMMAND: python -m unittest discover -v -s {package}/python/ -p "${{ inputs.test-filter || '*_test.py' }}"
+
+jobs:
+
+  build_sdist:
+    name: Build Source Distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ${{ env.PACKAGE_DIR }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+    - name: Install dependencies
+      run: pip install --upgrade setuptools twine
+    - name: Build sdist
+      run: python setup.py sdist
+    - uses: actions/upload-artifact@v4
+      with:
+        path: ${{ env.PACKAGE_DIR }}/dist/*.tar.gz
+        name: sdist
+        if-no-files-found: error
+
+  build_wheels:
+    name: ${{ matrix.type }} ${{ matrix.arch }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-13 (x86_64) is retired; macos-15-intel is the x86_64 mac runner
+        os: [macos-15-intel, windows-latest]
+        arch: [auto64]
+        build: ["cp{38,39,310,311,312,313,314}-*"]
+        # temporarily disable building wheels for PyPy until this gets fixed:
+        # https://github.com/google/brotli-wheels/issues/19
+        # skip free-threaded Python builds until compatibility is verified
+        skip: ["pp* cp*t-*"]
+        include:
+          # manylinux2014 for python 3.8+ (broader compatibility)
+          - os: ubuntu-24.04
+            arch: auto
+            type: manylinux2014
+            build: "cp{38,39,310,311,312,313,314}-*"
+            CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
+            CIBW_MANYLINUX_I686_IMAGE: manylinux2014
+
+          - os: macos-latest
+            arch: universal2
+            build: "cp{38,39,310,311,312,313,314}-*"
+            skip: "pp* cp*t-*"
+
+          - os: windows-latest
+            arch: auto32
+            build: "cp{38,39,310,311,312,313,314}-*"
+            skip: "pp* cp*t-*"
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+    # cibuildwheel depends on patchelf on macOS; the newest release-era
+    # patchelf (0.18.0.0) is sdist-only and its autotools build fails on the
+    # current macOS runner images, so take the newest prebuilt wheel instead.
+    - name: Install prebuilt patchelf @ macOS
+      if: ${{ runner.os == 'macOS' }}
+      run: pip install --only-binary patchelf patchelf
+    - name: Install dependencies
+      run: pip install cibuildwheel
+    - name: Build Wheels
+      run: python -m cibuildwheel --output-dir wheelhouse "${PACKAGE_DIR}"
+      env:
+        CIBW_BUILD: ${{ matrix.build }}
+        CIBW_SKIP: ${{ matrix.skip }}
+        CIBW_MANYLINUX_I686_IMAGE: ${{ matrix.CIBW_MANYLINUX_I686_IMAGE }}
+        CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.CIBW_MANYLINUX_X86_64_IMAGE }}
+        CIBW_ARCHS: ${{ matrix.arch }}
+    - uses: actions/upload-artifact@v4
+      with:
+        path: wheelhouse/*.whl
+        name: wheels-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.type }}
+        if-no-files-found: error
+
+  build_arch_wheels:
+    name: py${{ matrix.python }} on ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        # aarch64 uses qemu so it's slow, build each py version in parallel jobs
+        python: [38, 39, 310, 311, 312, 313, 314]
+        arch: [aarch64, ppc64le]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+    - uses: docker/setup-qemu-action@v3
+      with:
+        platforms: all
+    - name: Install dependencies
+      run: pip install cibuildwheel
+    - name: Build Wheels
+      run: python -m cibuildwheel --output-dir wheelhouse "${PACKAGE_DIR}"
+      env:
+        CIBW_BUILD: cp${{ matrix.python }}-*
+        CIBW_ARCHS: ${{ matrix.arch }}
+    - uses: actions/upload-artifact@v4
+      with:
+        path: wheelhouse/*.whl
+        name: wheels-${{ matrix.arch }}-${{ matrix.python }}
+        if-no-files-found: error
+
+  build_wheels_py36_37:
+    name: ${{ matrix.type }} ${{ matrix.arch }} on ${{ matrix.os }} (py36-37)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest]
+        arch: [auto64]
+        build: ["cp{36,37}-*"]
+        skip: ["pp*"]
+        include:
+          # manylinux2010 for python 3.6-3.7 (these versions not in manylinux2014)
+          - os: ubuntu-24.04
+            arch: auto
+            type: manylinux2010
+            build: "cp{36,37}-*"
+            CIBW_MANYLINUX_X86_64_IMAGE: manylinux2010
+            CIBW_MANYLINUX_I686_IMAGE: manylinux2010
+
+          - os: windows-latest
+            arch: auto32
+            build: "cp{36,37}-*"
+            skip: "pp*"
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+    - name: Install dependencies
+      run: pip install cibuildwheel==2.23.3
+    - name: Build Wheels
+      run: python -m cibuildwheel --output-dir wheelhouse "${PACKAGE_DIR}"
+      env:
+        CIBW_BUILD: ${{ matrix.build }}
+        CIBW_SKIP: ${{ matrix.skip }}
+        CIBW_MANYLINUX_I686_IMAGE: ${{ matrix.CIBW_MANYLINUX_I686_IMAGE }}
+        CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.CIBW_MANYLINUX_X86_64_IMAGE }}
+        CIBW_ARCHS: ${{ matrix.arch }}
+    - uses: actions/upload-artifact@v4
+      with:
+        path: wheelhouse/*.whl
+        name: wheels-py36-37-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.type }}
+        if-no-files-found: error
+
+  build_arch_wheels_py36_37:
+    name: py${{ matrix.python }} on ${{ matrix.arch }} (py36-37)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        python: [36, 37]
+        arch: [aarch64, ppc64le]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+    - uses: docker/setup-qemu-action@v3
+      with:
+        platforms: all
+    - name: Install dependencies
+      run: pip install cibuildwheel==2.23.3
+    - name: Build Wheels
+      run: python -m cibuildwheel --output-dir wheelhouse "${PACKAGE_DIR}"
+      env:
+        CIBW_BUILD: cp${{ matrix.python }}-*
+        CIBW_ARCHS: ${{ matrix.arch }}
+    - uses: actions/upload-artifact@v4
+      with:
+        path: wheelhouse/*.whl
+        name: wheels-py36-37-${{ matrix.arch }}-${{ matrix.python }}
+        if-no-files-found: error
+
+  build_wheels_py27:
+    name: ${{ matrix.type }} ${{ matrix.arch }} on ${{ matrix.os }} (py27)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64 and i686
+          - os: ubuntu-24.04
+            arch: auto
+            build: "cp27-*"
+            type: manylinux1
+            CIBW_MANYLINUX_X86_64_IMAGE: manylinux1
+            CIBW_MANYLINUX_I686_IMAGE: manylinux1
+
+          # macOS x86_64
+          - os: macos-15-intel
+            arch: auto64
+            build: "cp27-*"
+            type: macos
+            CIBW_MANYLINUX_X86_64_IMAGE: ""
+            CIBW_MANYLINUX_I686_IMAGE: ""
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+
+    - name: Install dependencies
+      run: pip install cibuildwheel==1.12.0
+
+    - name: Build Wheels
+      run: python -m cibuildwheel --output-dir wheelhouse "${PACKAGE_DIR}"
+      env:
+        CIBW_BUILD: ${{ matrix.build }}
+        CIBW_MANYLINUX_I686_IMAGE: ${{ matrix.CIBW_MANYLINUX_I686_IMAGE }}
+        CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.CIBW_MANYLINUX_X86_64_IMAGE }}
+        CIBW_ARCHS: ${{ matrix.arch }}
+        # Enable C99 for Python 2.7 (brotli requires it)
+        CIBW_ENVIRONMENT: "CFLAGS='-std=c99'"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        path: wheelhouse/*.whl
+        name: wheels-py27-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.type }}
+        if-no-files-found: error
+
+  build_wheels_py27_windows:
+    name: Python 2.7 on Windows ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            python_arch: amd64
+          - arch: x86
+            python_arch: x86
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Set up Python 3.x
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+
+    - name: Install Python 2.7 via Chocolatey
+      shell: pwsh
+      run: |
+        $pythonArch = "${{ matrix.python_arch }}"
+        if ($pythonArch -eq "x86") {
+            Write-Host "Installing Python 2.7 32-bit..."
+            choco install python2 --version=2.7.18 --x86 -y --force
+        } else {
+            Write-Host "Installing Python 2.7 64-bit..."
+            choco install python2 --version=2.7.18 --forcex64 -y --force
+        }
+        # Python 2.7 installs to C:\Python27 (or C:\Python27-x86 for x86 on x64 host)
+        $pythonPath = if ($pythonArch -eq "x86" -and (Test-Path "C:\Python27-x86")) { "C:\Python27-x86" } else { "C:\Python27" }
+        Write-Host "Python installed to: $pythonPath"
+        # Prepend to PATH so 'python' command uses Python 2.7
+        echo "$pythonPath" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        echo "$pythonPath\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+    - name: Verify Python 2.7 installation
+      shell: cmd
+      run: |
+        python --version
+        python -c "import struct; print(struct.calcsize('P') * 8)"
+        python -c "import sys; print('Python executable: ' + sys.executable)"
+        python -c "import sys; print('Python prefix: ' + sys.prefix)"
+
+    - name: Install MinGW
+      shell: pwsh
+      run: |
+        $pythonArch = "${{ matrix.python_arch }}"
+        if ($pythonArch -eq "x86") {
+            Write-Host "Installing MinGW-w64 32-bit..."
+            choco install mingw --version=11.2.0.07112021 --x86 -y --force
+            $mingwBin = "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw32\bin"
+        } else {
+            Write-Host "Installing MinGW-w64 64-bit..."
+            choco install mingw --version=11.2.0.07112021 -y --force
+            $mingwBin = "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin"
+        }
+        Write-Host "Prepending $mingwBin to PATH"
+        echo "$mingwBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+    - name: Create MinGW-compatible Python import library
+      shell: cmd
+      run: |
+        cd C:\Python27\libs
+        echo Removing MSVC import libraries...
+        if exist python27.lib ren python27.lib python27.lib.bak
+        if exist libmsvcr90.a del libmsvcr90.a
+        if exist msvcr90.lib ren msvcr90.lib msvcr90.lib.bak
+        echo.
+        echo Creating MinGW import library...
+        gendef C:\Windows\System32\python27.dll
+        dlltool --dllname python27.dll --def python27.def --output-lib libpython27.a
+        echo.
+        echo After:
+        dir *.lib *.a
+
+    - name: Configure distutils to use MinGW
+      shell: pwsh
+      run: |
+        # Create distutils.cfg with compiler selection
+        $pythonLib = "C:\Python27\Lib"
+        $distutilsCfg = "$pythonLib\distutils\distutils.cfg"
+        $pythonArch = "${{ matrix.python_arch }}"
+        if ($pythonArch -eq "amd64") {
+            # Add MS_WIN64 define for 64-bit builds
+            $content = @"
+        [build]
+        compiler=mingw32
+
+        [build_ext]
+        define=MS_WIN64
+        "@
+        } else {
+            $content = @"
+        [build]
+        compiler=mingw32
+        "@
+        }
+        $content | Out-File -FilePath $distutilsCfg -Encoding ascii
+        Write-Host "Created $distutilsCfg with content:"
+        Get-Content $distutilsCfg
+
+    - name: Build wheel
+      shell: cmd
+      run: |
+        python -m pip install --upgrade "pip<21"
+        python -m pip install "setuptools<45" "wheel<0.38"
+        python setup.py bdist_wheel --dist-dir wheelhouse
+
+    - name: Verify static linking
+      shell: pwsh
+      run: |
+        # Extract wheel and check DLL dependencies
+        $wheel = Get-ChildItem wheelhouse\*.whl | Select-Object -First 1
+        Write-Host "Checking wheel: $($wheel.Name)"
+
+        # Extract wheel (it's just a zip file)
+        $extractDir = "wheel_extracted"
+        Expand-Archive -Path $wheel.FullName -DestinationPath $extractDir -Force
+
+        # Find the .pyd file
+        $pydFile = Get-ChildItem -Path $extractDir -Filter "_brotli*.pyd" -Recurse | Select-Object -First 1
+        Write-Host "`nFound extension: $($pydFile.FullName)"
+
+        # Check DLL dependencies using objdump (already in PATH from MinGW)
+        Write-Host "`nDLL Dependencies:"
+        objdump -p $pydFile.FullName | Select-String "DLL Name:"
+
+        # Check for unwanted MinGW DLLs
+        $deps = objdump -p $pydFile.FullName | Select-String "DLL Name:"
+        if ($deps -match "libgcc|libstdc\+\+") {
+            Write-Error "ERROR: Found MinGW runtime DLL dependencies - static linking failed!"
+            exit 1
+        } else {
+            Write-Host "`nSUCCESS: No MinGW runtime DLL dependencies found - static linking worked!"
+        }
+
+    - name: Test wheel
+      shell: cmd
+      run: |
+        python -m pip install wheelhouse\*.whl
+        python -m unittest discover -v -s .\python\ -p "${{ inputs.test-filter || '*_test.py' }}"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        path: wheelhouse/*.whl
+        name: wheels-py27-windows-${{ matrix.arch }}
+        if-no-files-found: error

@@ -8,11 +8,7 @@
 name: Build/Test WASM
 
 on:
-  push:
-    branches:
-      - master
-  pull_request:
-    types: [opened, reopened, labeled, unlabeled, synchronize]
+  workflow_dispatch:
 
 permissions:
   contents: read
